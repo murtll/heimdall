@@ -43,6 +43,68 @@ jobs:
           hack/heimdall/verify-release.sh release-files \
             "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/heimdall-release.yaml@refs/tags/${VERSION}" \
             2>&1 | tee verification.log
+      - name: verify the extension and overlay catalogues
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          # The client files are added to a release after it is published, so a
+          # release that predates them has no talosctl to check with.
+          if ! gh release view "${VERSION}" --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name' |
+            grep -qx 'talosctl-linux-amd64'; then
+            echo "::notice::${VERSION} has no talosctl-linux-amd64 asset, so the bundle of its catalogues is not checked"
+            exit 0
+          fi
+
+          gh release download "${VERSION}" --repo "${GITHUB_REPOSITORY}" --dir clients --pattern 'talosctl-linux-amd64'
+          chmod +x clients/talosctl-linux-amd64
+
+          # A client built before HeimdallOS taught talos-bundle to list only its
+          # own images names the Talos image and fails late, so it cannot be held
+          # to the checks below: the same release would report false errors.
+          offline="$(clients/talosctl-linux-amd64 image talos-bundle --extensions=false --overlays=false "${VERSION}" 2> /dev/null || true)"
+
+          if grep -q '^ghcr\.io/heimdallos/talos:' <<<"${offline}"; then
+            echo "::notice::talosctl from ${VERSION} predates the HeimdallOS bundle fix, so its talos-bundle output is not checked"
+            exit 0
+          fi
+
+          # The client resolves the images of the version from the catalogues
+          # that the extensions and overlays repositories published for it.
+          if ! clients/talosctl-linux-amd64 image talos-bundle "${VERSION}" > bundle.txt 2> bundle.err; then
+            cat bundle.err
+            echo "::error::talos-bundle failed for the published release ${VERSION}"
+            exit 1
+          fi
+
+          if [[ ! -s bundle.txt ]]; then
+            echo "::error::talos-bundle printed no image for the published release ${VERSION}"
+            exit 1
+          fi
+
+          cat bundle.txt
+
+          # Every image of the release and of its catalogues is published under
+          # the name of the organization.
+          if grep -v '^ghcr\.io/heimdallos/' bundle.txt; then
+            echo "::error::talos-bundle printed an image that is not under ghcr.io/heimdallos/"
+            exit 1
+          fi
+
+          # A version that HeimdallOS never released fails before it prints
+          # anything, because neither catalogue carries it.
+          if clients/talosctl-linux-amd64 image talos-bundle v1.11.2 > unreleased.txt 2> unreleased.err; then
+            echo "::error::talos-bundle accepted v1.11.2, which HeimdallOS never released"
+            exit 1
+          fi
+
+          if [[ -s unreleased.txt ]]; then
+            echo "::error::talos-bundle printed images for the unreleased v1.11.2"
+            exit 1
+          fi
+
+          cat unreleased.err
       - name: save verification evidence
         if: always() && github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

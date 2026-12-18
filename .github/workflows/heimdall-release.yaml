@@ -422,6 +422,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # The release job runs the imager of this release to read the catalogues.
+      packages: read
     env:
       COMMIT: ${{ needs.build-test-publish.outputs.commit }}
     steps:
@@ -463,3 +465,103 @@ jobs:
           fi
 
           gh release create "${VERSION}" "${flags[@]}" release-files/*
+      - name: export the catalogue references of this release
+        id: catalogues
+        # The release is published, so a catalogue check that fails must not mark
+        # the workflow as failed: the client files are added only after a
+        # successful release workflow, and a missing client cannot be fixed by
+        # publishing a release again.
+        continue-on-error: true
+        env:
+          VERSION: ${{ needs.build-test-publish.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+          GH_ACTOR: ${{ github.actor }}
+        run: |
+          imager="$(grep -m1 '/imager:' release-files/images.txt || true)"
+
+          if [[ -z "${imager}" ]]; then
+            echo "::error::release-files/images.txt names no imager image"
+            exit 1
+          fi
+
+          # The imager of the release resolves the catalog it was built with, so
+          # the references it prints are the ones the release carries. Each
+          # repository publishes the catalogue of its own kind, so each one is
+          # told only about the references its catalogue has to carry.
+          echo "${GH_TOKEN}" | docker login ghcr.io --username "${GH_ACTOR}" --password-stdin
+          extensions="$(docker run --rm "${imager}" recipe catalog --version "${VERSION}" --kind extension --format refs)"
+          overlays="$(docker run --rm "${imager}" recipe catalog --version "${VERSION}" --kind overlay --format refs)"
+
+          echo "extension references:"
+          echo "${extensions}"
+          echo "overlay references:"
+          echo "${overlays}"
+
+          if [[ -z "${extensions}" && -z "${overlays}" ]]; then
+            echo "::error::the catalog of ${VERSION} names no image"
+            exit 1
+          fi
+
+          {
+            echo "extensions_b64<<CATALOGUE_EXTENSIONS"
+            printf '%s' "${extensions}" | base64 | tr -d '\n'
+            echo
+            echo "CATALOGUE_EXTENSIONS"
+            echo "overlays_b64<<CATALOGUE_OVERLAYS"
+            printf '%s' "${overlays}" | base64 | tr -d '\n'
+            echo
+            echo "CATALOGUE_OVERLAYS"
+          } >> "${GITHUB_OUTPUT}"
+      - name: dispatch the catalogue publications
+        id: dispatch
+        # Nothing is dispatched without the references the previous step exports.
+        if: steps.catalogues.outcome == 'success'
+        continue-on-error: true
+        env:
+          # A workflow in another repository cannot be dispatched with
+          # GITHUB_TOKEN, which reaches this repository only.
+          GH_TOKEN: ${{ secrets.CATALOGUE_DISPATCH_TOKEN }}
+          VERSION: ${{ needs.build-test-publish.outputs.version }}
+          EXTENSION_REFS: ${{ steps.catalogues.outputs.extensions_b64 }}
+          OVERLAY_REFS: ${{ steps.catalogues.outputs.overlays_b64 }}
+          EXTENSIONS_REPO: ${{ vars.EXTENSIONS_REPO || 'HeimdallOS/extensions' }}
+          OVERLAYS_REPO: ${{ vars.OVERLAYS_REPO || 'HeimdallOS/overlays' }}
+        run: |
+          if [[ -z "${GH_TOKEN}" ]]; then
+            echo "::notice::the extensions and overlays catalogues of ${VERSION} are not published: set the CATALOGUE_DISPATCH_TOKEN secret to a token that may run workflows in ${EXTENSIONS_REPO} and ${OVERLAYS_REPO}. GITHUB_TOKEN cannot dispatch a workflow in another repository."
+            exit 0
+          fi
+
+          # A catalogue is published even when it carries no required
+          # reference, so the field is left out rather than sent empty.
+          dispatch() {
+            local repo="$1" refs="$2" fields=()
+
+            fields+=(--field "publish_version=${VERSION}")
+
+            if [[ -n "${refs}" ]]; then
+              fields+=(--field "required_refs_b64=${refs}")
+            fi
+
+            gh workflow run heimdall-publish-catalogue.yaml --repo "${repo}" "${fields[@]}"
+            echo "dispatched heimdall-publish-catalogue.yaml in ${repo} for ${VERSION}"
+          }
+
+          dispatch "${EXTENSIONS_REPO}" "${EXTENSION_REFS}"
+          dispatch "${OVERLAYS_REPO}" "${OVERLAY_REFS}"
+      - name: report catalogue dispatch status
+        # The release and its client files matter more than the catalogues, so a
+        # failure above is reported here rather than by failing the job.
+        if: steps.catalogues.outcome == 'failure' || steps.dispatch.outcome == 'failure'
+        env:
+          VERSION: ${{ needs.build-test-publish.outputs.version }}
+          EXTENSIONS_REPO: ${{ vars.EXTENSIONS_REPO || 'HeimdallOS/extensions' }}
+          OVERLAYS_REPO: ${{ vars.OVERLAYS_REPO || 'HeimdallOS/overlays' }}
+        run: |
+          echo "::warning::the catalogues of ${VERSION} were not dispatched, so talos-bundle names no image for it. Run heimdall-publish-catalogue.yaml in ${EXTENSIONS_REPO} and ${OVERLAYS_REPO} for ${VERSION} by hand."
+          {
+            echo "### Catalogue publication"
+            echo
+            echo "The catalogues of ${VERSION} were not dispatched, so \`talosctl image talos-bundle ${VERSION}\` names no image for it."
+            echo "Run \`heimdall-publish-catalogue.yaml\` in ${EXTENSIONS_REPO} and ${OVERLAYS_REPO} for ${VERSION} by hand."
+          } >> "${GITHUB_STEP_SUMMARY}"
