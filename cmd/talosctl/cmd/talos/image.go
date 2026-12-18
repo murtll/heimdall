@@ -569,6 +569,19 @@ var imageTalosBundleCmd = &cobra.Command{
 			return fmt.Errorf("invalid tag %q: %w", tag, err)
 		}
 
+		// Talos builds publish the talos and talosctl-all images; a build under
+		// another name publishes only what that name does, and the catalogues of
+		// the extensions and overlays belong to that name as well.
+		ownBuild := images.Username != "siderolabs"
+
+		if ownBuild {
+			// Checked before the first line is printed, so that a release which
+			// does not exist leaves the output empty.
+			if err = checkCataloguesReleased(cmd.Context(), tag); err != nil {
+				return err
+			}
+		}
+
 		sources := images.ListSourcesFor(tag)
 
 		if semTag.LT(talosLegacyInstallerMaximumVersion) {
@@ -577,8 +590,12 @@ var imageTalosBundleCmd = &cobra.Command{
 
 		safeout.Printf("%s\n", sources.InstallerBase)
 		safeout.Printf("%s\n", sources.Imager)
-		safeout.Printf("%s\n", sources.Talos)
-		safeout.Printf("%s\n", sources.TalosctlAll)
+
+		if !ownBuild {
+			safeout.Printf("%s\n", sources.Talos)
+			safeout.Printf("%s\n", sources.TalosctlAll)
+		}
+
 		safeout.Printf("%s\n", sources.Overlays)
 		safeout.Printf("%s\n", sources.Extensions)
 
@@ -623,6 +640,25 @@ var (
 	// talosLegacyInstallerMaximumVersion is the maximum version for which the legacy installer image is included in the talos-bundle output.
 	talosLegacyInstallerMaximumVersion = semver.MustParse("1.14.0-alpha.0")
 )
+
+// checkCataloguesReleased reports the first enabled set of images whose
+// catalogue the owner of the images has not published for the tag, so that a
+// release that does not exist fails before anything is printed.
+func checkCataloguesReleased(ctx context.Context, tag string) error {
+	if imageTalosBundleCmdFlags.extensions {
+		if err := artifacts.CheckReleaseExists(ctx, images.DefaultExtensionsManifestRepository, tag); err != nil {
+			return err
+		}
+	}
+
+	if imageTalosBundleCmdFlags.overlays {
+		if err := artifacts.CheckReleaseExists(ctx, images.DefaultOverlaysManifestRepository, tag); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
 
 // imageIntegrationCmd represents the integration image command.
 var imageIntegrationCmd = &cobra.Command{

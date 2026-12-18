@@ -7,8 +7,10 @@ package artifacts
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/authn"
@@ -16,6 +18,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/siderolabs/talos/pkg/machinery/constants"
@@ -25,6 +28,19 @@ type imageHandler func(ctx context.Context, img v1.Image) error
 
 // FetchTimeout controls overall timeout for fetching artifacts for a release.
 const FetchTimeout = 20 * time.Minute
+
+// releaseCheckTimeout bounds the check that a release exists, as it is a
+// single request rather than a fetch.
+const releaseCheckTimeout = time.Minute
+
+// notReleasedErrorCodes are the registry answers that mean the manifest is not
+// there: the tag is unknown, or the registry does not let the caller read it.
+var notReleasedErrorCodes = map[transport.ErrorCode]struct{}{
+	transport.DeniedErrorCode:          {},
+	transport.ManifestUnknownErrorCode: {},
+	transport.NameUnknownErrorCode:     {},
+	transport.UnauthorizedErrorCode:    {},
+}
 
 type fetchManager struct {
 	puller *remote.Puller
@@ -45,6 +61,59 @@ func newManager() (*fetchManager, error) {
 	return &fetchManager{
 		puller: puller,
 	}, nil
+}
+
+// CheckReleaseExists fails when the repository has no manifest for the tag,
+// which is how a release that was never published shows itself. It reads the
+// manifest head only, so it downloads nothing.
+func CheckReleaseExists(ctx context.Context, repository, tag string) error {
+	repoRef, err := name.NewTag(repository + ":" + tag)
+	if err != nil {
+		return fmt.Errorf("failed to parse image reference %s:%s: %w", repository, tag, err)
+	}
+
+	m, err := newManager()
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, releaseCheckTimeout)
+	defer cancel()
+
+	if _, err = m.puller.Head(ctx, repoRef); err != nil {
+		return releaseError(err, repoRef)
+	}
+
+	return nil
+}
+
+// releaseError says which release is missing when the registry answers that the
+// manifest is absent or unreadable, and keeps the registry error otherwise.
+func releaseError(err error, ref name.Tag) error {
+	var transportErr *transport.Error
+
+	if errors.As(err, &transportErr) && manifestMissing(transportErr) {
+		return fmt.Errorf("HeimdallOS has not released %s: the manifest of %s is not published: %w", ref.TagStr(), ref, err)
+	}
+
+	return fmt.Errorf("failed to check %s: %w", ref, err)
+}
+
+// manifestMissing reports whether the registry error means the manifest does
+// not exist, or the caller may not see it.
+func manifestMissing(err *transport.Error) bool {
+	switch err.StatusCode {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
+		return true
+	}
+
+	for _, diagnostic := range err.Errors {
+		if _, ok := notReleasedErrorCodes[diagnostic.Code]; ok {
+			return true
+		}
+	}
+
+	return false
 }
 
 func (m *fetchManager) fetchImageByTag(ctx context.Context, repository, tag string, imageHandler imageHandler) error {
