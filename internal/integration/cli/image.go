@@ -8,6 +8,7 @@ package cli
 
 import (
 	_ "embed"
+	"os"
 	"regexp"
 	"strings"
 	"testing"
@@ -62,11 +63,12 @@ var (
 
 // TestTalosBundle verifies talos-bundle Talos list of images.
 func (suite *ImageSuite) TestTalosBundle() {
-	// The expected lists are Sidero's images, and talos-bundle reads the extensions and overlays
-	// catalogues of the image owner of the build. HeimdallOS does not publish those catalogues
-	// yet, see HeimdallOS/heimdall#34.
+	// The expected lists are Sidero's images, and talos-bundle reads the
+	// extensions and overlays catalogues of the image owner of the build.
 	if images.Username != "siderolabs" {
-		suite.T().Skipf("the build publishes its images as %s, which has no extensions and overlays catalogues (HeimdallOS/heimdall#34)", images.Username)
+		suite.testOwnTalosBundle()
+
+		return
 	}
 
 	for rawTag, out := range map[string]string{
@@ -106,6 +108,60 @@ func (suite *ImageSuite) TestTalosBundle() {
 		[]string{"image", "talos-bundle", "v" + tag.FinalizeVersion()},
 		base.StdoutEmpty(),
 		base.ShouldFail(),
+	)
+}
+
+// testOwnTalosBundle verifies the bundle of a build that publishes its images
+// under its own name, and so reads the catalogues of that name. It names the
+// images of the release, and it fails for a version whose catalogues are not
+// published. See HeimdallOS/heimdall#34.
+func (suite *ImageSuite) testOwnTalosBundle() {
+	registry := regexp.QuoteMeta(images.Registry + "/" + images.Username + "/")
+
+	tag, err := semver.ParseTolerant(normalizeTag(version.Tag))
+	assert.NoError(suite.T(), err)
+
+	next := tag
+	next.Patch = 0
+	assert.NoError(suite.T(), next.IncrementMinor())
+
+	// A HeimdallOS build accepts the versions from its first release line on,
+	// so the version of Talos the fork started from, a version that does not
+	// exist yet and a version without the "v" prefix all fail in the argument
+	// check, before the command prints anything.
+	for _, arg := range []string{"v1.11.2", tag.String(), "v" + next.String()} {
+		suite.RunCLI(
+			[]string{"image", "talos-bundle", arg},
+			base.StdoutEmpty(),
+			base.ShouldFail(),
+		)
+	}
+
+	// Without the catalogues the command reads no registry, so it works for a
+	// build whose release is not published yet. The release publishes every
+	// image the command names, the talos and talosctl-all ones included.
+	suite.RunCLI(
+		[]string{"image", "talos-bundle", "--extensions=false", "--overlays=false", version.Tag},
+		base.StdoutShouldMatch(regexp.MustCompile(registry+"installer-base:")),
+		base.StdoutShouldMatch(regexp.MustCompile(registry+"imager:")),
+		base.StdoutShouldMatch(regexp.MustCompile(registry+"talos:")),
+		base.StdoutShouldMatch(regexp.MustCompile(registry+"talosctl-all:")),
+		base.StdoutShouldMatch(regexp.MustCompile(registry+"overlays:")),
+		base.StdoutShouldMatch(regexp.MustCompile(registry+"extensions:")),
+	)
+
+	// The catalogues of a release are published with it, so their images are
+	// checked only against a release, never against a candidate of a run.
+	if os.Getenv("HEIMDALL_VERIFY_CATALOGUES") != "1" {
+		suite.T().Log("set HEIMDALL_VERIFY_CATALOGUES=1 and run against a published release to check the catalogues")
+
+		return
+	}
+
+	suite.RunCLI(
+		[]string{"image", "talos-bundle", version.Tag},
+		base.StdoutShouldMatch(regexp.MustCompile(registry+"extensions:")),
+		base.StdoutShouldMatch(regexp.MustCompile(registry+`\S+@sha256:[0-9a-f]{64}`)),
 	)
 }
 
