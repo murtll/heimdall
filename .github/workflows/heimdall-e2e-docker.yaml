@@ -1,0 +1,190 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright The HeimdallOS Authors.
+#
+# Builds the talos container image into a registry on the runner, boots a
+# cluster of containers from it with the docker provisioner and runs the short
+# integration tests against it. This is the only job that starts
+# ghcr.io/heimdallos/talos, the image the release publishes next to the
+# installer: the QEMU test boots the kernel and the initramfs instead, and
+# never touches that image.
+#
+# The docker provisioner needs neither root nor KVM, because the nodes are
+# containers on the runner, so the job runs as the runner user. The nodes are
+# created from the image the job builds, which the docker daemon pulls from the
+# registry on the runner: a loopback address needs no insecure-registry entry.
+# The nodes install nothing, so they never pull the installer from that
+# registry, and they use the CNI plugins of their own rootfs.
+#
+# A run takes far less than the QEMU one, but still long enough to stay off
+# every commit: it starts on demand, by hand or with the e2e-docker label on a
+# pull request, and on main every Sunday evening together with the QEMU test, so
+# that the weekly edge release on Monday morning (heimdall-edge.yaml) has a
+# tested commit to build.
+name: e2e-docker
+"on":
+  schedule:
+    - cron: "0 18 * * 0"
+  workflow_dispatch:
+  pull_request:
+    types:
+      - labeled
+      - synchronize
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+env:
+  LOCAL_REGISTRY: 127.0.0.1:5005
+  USERNAME: heimdallos
+  PLATFORM: linux/amd64
+  BUILDER: heimdall-release
+  # The job stops early if less than this is free on / after the cleanup.
+  MIN_FREE_GB: "20"
+jobs:
+  e2e-docker:
+    if: >-
+      github.event_name != 'pull_request' ||
+      contains(github.event.pull_request.labels.*.name, 'e2e-docker')
+    runs-on: [self-hosted, heimdall, kvm]
+    timeout-minutes: 120
+    steps:
+      - name: remove files left by an earlier run
+        run: |
+          # A job that ran as root, such as the QEMU one, can leave files the
+          # runner user cannot remove.
+          rm -rf "${GITHUB_WORKSPACE}/_out" /tmp/e2e /tmp/logs-*.tar.gz 2>/dev/null ||
+            sudo rm -rf "${GITHUB_WORKSPACE}/_out" /tmp/e2e /tmp/logs-*.tar.gz
+      - name: check out the runner tools
+        # The cleanup and builder scripts, from the commit of this workflow,
+        # not the commit under test: an older commit may lack them. A sparse
+        # checkout is small enough to succeed on a nearly full disk.
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: runner-tools
+          sparse-checkout: hack/heimdall
+          persist-credentials: false
+      - name: check free disk space
+        # A job that failed or was cancelled earlier can leave containers, a
+        # registry and a large build cache behind. No other job runs on this
+        # runner now, so everything the cleanup finds is left over.
+        run: |
+          install -m 0755 runner-tools/hack/heimdall/runner-cleanup.sh runner-tools/hack/heimdall/setup-builder.sh "${RUNNER_TEMP}/"
+          "${RUNNER_TEMP}/runner-cleanup.sh" --all-clusters --min-free "${MIN_FREE_GB}"
+      - name: checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: version
+        # Integration tests derive the machine configuration contract from
+        # the version, so a test build carries a version of the current minor.
+        run: |
+          {
+            echo "TAG=v1.15.0-e2e.${GITHUB_RUN_NUMBER}"
+            echo "ABBREV_TAG=v1.15.0-e2e.${GITHUB_RUN_NUMBER}"
+            echo "SHA=$(git rev-parse --short=8 HEAD)"
+          } >> "${GITHUB_ENV}"
+      - name: install the tools the runner may lack
+        run: |
+          missing=()
+          command -v jq >/dev/null || missing+=(jq)
+          command -v curl >/dev/null || missing+=(curl)
+          if (( ${#missing[@]} )); then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${missing[@]}"
+          fi
+      - name: start the local registry
+        run: |
+          # A cancelled run can leave its registry on the same port.
+          docker rm -f heimdall-e2e-registry heimdall-release-registry 2>/dev/null || true
+          docker run -d --name heimdall-e2e-registry -p "0.0.0.0:${LOCAL_REGISTRY##*:}:5000" registry:2
+      - name: use a docker configuration without registry logins
+        # The build pulls public images and pushes only to the local
+        # registry, so it needs no credentials. A login that another job
+        # left on the runner outlives its token, and ghcr.io then refuses
+        # every pull that carries it ("failed to fetch oauth token: denied").
+        # The job keeps the builders and CLI plugins and drops the logins.
+        run: |
+          source="${DOCKER_CONFIG:-${HOME}/.docker}"
+          target="${RUNNER_TEMP}/docker-config"
+          rm -rf "${target}"
+          mkdir -p "${target}"
+          echo '{}' > "${target}/config.json"
+          for dir in buildx cli-plugins contexts; do
+            if [[ -d "${source}/${dir}" ]]; then
+              cp -a "${source}/${dir}" "${target}/"
+            fi
+          done
+          echo "DOCKER_CONFIG=${target}" >> "${GITHUB_ENV}"
+      - name: set up the builder
+        # The builder is kept between runs and collects its own garbage after
+        # every build, so its cache cannot fill the disk while the job runs.
+        run: |
+          "${RUNNER_TEMP}/setup-builder.sh"
+      - name: build the client and the test tools
+        run: |
+          make talosctl-linux-amd64 integration-test-linux-amd64 external-artifacts
+      - name: build the talos container image
+        env:
+          IMAGE_REGISTRY: ${{ env.LOCAL_REGISTRY }}
+          PUSH: "true"
+        run: |
+          make talos
+      - name: free the build cache before booting the cluster
+        # The image is already in the local registry, and the containers grow
+        # while the tests run, so they get the space the cache no longer needs.
+        run: |
+          docker buildx prune --builder "${BUILDER}" --force --keep-storage 10gb
+          df -h /
+      - name: boot a docker cluster and run the short integration tests
+        env:
+          IMAGE_REGISTRY: ${{ env.LOCAL_REGISTRY }}
+          SHORT_INTEGRATION_TEST: "yes"
+          REGISTRY_MIRROR_FLAGS: "no"
+        run: |
+          # The nodes are containers, so they boot machined from the image
+          # rather than a UKI. The Talos-in-Talos test names a talos image of
+          # its own, and the short suite skips it, but a longer run should
+          # still name this build rather than the one of Sidero. Without
+          # fail-fast, one run reports every failing test instead of the first.
+          export EXTRA_TEST_ARGS="-talos.verifyukibooted=false -talos.image=${IMAGE_REGISTRY}/${USERNAME}/talos -talos.failfast=false"
+
+          # A cluster left by an interrupted run holds the containers and the
+          # network of its name.
+          _out/talosctl-linux-amd64 cluster destroy --provisioner docker --name e2e-docker > /dev/null 2>&1 || true
+
+          make e2e-docker
+      - name: collect the cluster logs
+        if: always()
+        run: |
+          mkdir -p logs
+          cp /tmp/logs-*.tar.gz logs/ 2>/dev/null || true
+          cp /tmp/support-e2e-docker.zip logs/ 2>/dev/null || true
+      - name: save the cluster logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-docker-logs
+          path: logs
+          retention-days: 7
+      - name: clean up
+        if: always()
+        run: |
+          if [[ -x _out/talosctl-linux-amd64 ]]; then
+            _out/talosctl-linux-amd64 cluster destroy --provisioner docker --name e2e-docker 2>/dev/null || true
+          fi
+          docker rm -f heimdall-e2e-registry || true
+          # A job that ran as root, such as the QEMU one, can leave files the
+          # runner user cannot remove.
+          rm -rf "${GITHUB_WORKSPACE}/_out" /tmp/e2e /tmp/logs-*.tar.gz 2>/dev/null ||
+            sudo rm -rf "${GITHUB_WORKSPACE}/_out" /tmp/e2e /tmp/logs-*.tar.gz
+      - name: free disk space on the runner
+        if: always()
+        run: |
+          if [[ -x "${RUNNER_TEMP}/runner-cleanup.sh" ]]; then
+            "${RUNNER_TEMP}/runner-cleanup.sh"
+          else
+            echo "the cleanup script was not checked out; the next job cleans the runner before it starts"
+          fi
